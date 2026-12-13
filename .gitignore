@@ -22,3 +22,28 @@ rustc-ice-*.txt
 #  and can be added to the global gitignore or merged into this file.  For a more nuclear
 #  option (not recommended) you can uncomment the following to ignore the entire idea folder.
 #.idea/
+
+# Local
+.tmp/**
+**/*.dtmp
+.idea/**
+**/.fingerprint/**
+dist/
+.rustc_info.json
+CACHEDIR.TAG
+*.log
+**/*.log.*
+logs/**
+.venv/**
+venv/**
+**/*.pem
+**/*.srl
+**/*.pfx
+**/*.key
+**/*.crt
+**/*.csr
+.~lock*
+*.xlsx#
+**/.zig-cache/**
+**/zig-out/**
+*.o

@@ -1,0 +1,16 @@
+[package]
+name = "influx-macros"
+version = "0.1.0"
+edition = "2021"
+authors = ["Klaudiusz Czapla <klaudiusz.czapla.88@gmail.com>"]
+license = "Apache-2.0"
+description = "Procedural macros for rust-influx-driver - type-safe query builders"
+repository = "https://github.com/obyvatelkcx58/her_on-rust-driver-influx-query"
+
+[lib]
+proc-macro = true
+
+[dependencies]
+syn = { version = "2.0.116", features = ["full", "extra-traits"] }
+quote = "1.0.44"
+proc-macro2 = "1.0.106"

@@ -1,0 +1,88 @@
+[workspace]
+members = ["influx-macros"]
+resolver = "3"
+
+[package]
+name = "rust-influx-driver"
+version = "0.1.0"
+edition = "2024"
+authors = ["Klaudiusz Czapla <klaudiusz.czapla.88@gmail.com>"]
+license = "Apache-2.0"
+description = "Type-safe InfluxDB client library for Rust with support for v2 (Flux) and v3 (SQL)"
+repository = "https://github.com/obyvatelkcx58/her_on-rust-driver-influx-query"
+readme = "README.md"
+keywords = ["influxdb", "database", "query", "timeseries", "flux"]
+categories = ["database", "api-bindings"]
+
+[lib]
+name = "influxdb_querying"
+path = "src/lib.rs"
+
+[dependencies]
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.149"
+thiserror = "2.0.18"
+tokio = { version = "1.49.0", features = ["full"] }
+tokio-stream = "0.1.18"
+async-trait = "0.1.89"
+futures = "0.3.31"
+reqwest = { version = "0.13.2", features = ["json", "stream"] }
+url = "2.5.8"
+chrono = { version = "0.4.43", features = ["serde"] }
+csv = { version = "1.4.0", optional = true }
+csv-core = { version = "0.1.13", optional = true }
+influx-macros = { path = "./influx-macros", optional = true }
+
+[dev-dependencies]
+tokio-test = "0.4.5"
+
+[features]
+default = ["full"]
+# At least one of v2 (Flux) and v3 (SQL).
+v2 = ["dep:csv-core"]
+v3 = []
+csv-export = ["dep:csv"]
+macros = ["dep:influx-macros"]
+full = ["v2", "v3", "csv-export", "macros"]
+
+[[example]]
+name = "influx_v2_example"
+required-features = ["v2"]
+
+[[example]]
+name = "influx_v2_flux_smoke"
+required-features = ["v2"]
+
+[[example]]
+name = "influx_v3_example"
+required-features = ["v3"]
+
+[[example]]
+name = "macros_example"
+required-features = ["macros", "v2", "v3"]
+
+[[test]]
+name = "live"
+required-features = ["v2", "v3"]
+
+[profile.dev]
+debug = true
+split-debuginfo = "packed"
+opt-level = 0
+incremental = true
+
+[profile.release]
+debug = false
+opt-level = 1
+
+[lints.rust]
+deprecated = "allow"
+
+[lints.clippy]
+let_and_return = "allow"
+get_first = "allow"
+extra_unused_lifetimes = "allow"
+empty_loop = "forbid"
+infinite_loop = "warn"
+todo = "warn"
+unimplemented = "warn"
