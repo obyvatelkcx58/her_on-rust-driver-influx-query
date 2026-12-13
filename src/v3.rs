@@ -27,11 +27,7 @@ pub struct InfluxV3Strategy {
 
 impl InfluxV3Strategy {
     pub fn new(config: ClientConfig, database: impl Into<String>) -> Result<Self> {
-        let client = Client::builder()
-            .timeout(std::time::Duration::from_secs(
-                config.timeout_seconds.unwrap_or(30),
-            ))
-            .build()?;
+        let client = config.build_http_client()?;
 
         Ok(Self {
             client,

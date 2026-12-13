@@ -5,9 +5,9 @@
 #[cfg(feature = "macros")]
 use chrono::{DateTime, Utc};
 #[cfg(feature = "macros")]
-use influx_macros::InfluxMeasurement;
+use heron_rust_driver_influx_query::*;
 #[cfg(feature = "macros")]
-use influxdb_querying::*;
+use heron_rust_driver_influx_query_macros::InfluxMeasurement;
 #[cfg(feature = "macros")]
 use serde::{Deserialize, Serialize};
 
@@ -179,8 +179,47 @@ async fn main() -> Result<()> {
         }
     }
 
-    // Example 6: All available methods
-    println!("=== Example 6: All Available Methods ===");
+    // Example 6: Windows of time, the same on v2 and v3
+    println!("=== Example 6: Windows of Time ===");
+
+    let windows_flux = CpuMetrics::query()
+        .last_hour()
+        .where_host("server1")
+        .avg_usage_idle()
+        .window("5m")
+        .build_flux(&bucket);
+    let windows_sql = CpuMetrics::query()
+        .last_hour()
+        .where_host("server1")
+        .avg_usage_idle()
+        .window("5m")
+        .build_sql();
+    println!("Flux:\n{}\nSQL:\n{}\n", windows_flux, windows_sql);
+
+    let windows = [
+        (
+            "v2",
+            client_v2
+                .query_collect::<serde_json::Value>(&windows_flux)
+                .await,
+        ),
+        (
+            "v3",
+            client_v3
+                .query_collect::<serde_json::Value>(&windows_sql)
+                .await,
+        ),
+    ];
+    for (version, result) in windows {
+        match result {
+            Ok(rows) => println!(" {} windows: {} rows", version, rows.len()),
+            Err(e) => println!("  {} windows failed: {}", version, e),
+        }
+    }
+    println!();
+
+    // Example 7: All available methods
+    println!("=== Example 7: All Available Methods ===");
     println!("\nFor CpuMetrics:");
     println!("  Tag filters:");
     println!("    - where_host(value)");
@@ -198,6 +237,7 @@ async fn main() -> Result<()> {
     println!("    - time_start(value)");
     println!("    - time_stop(value)");
     println!("\n  Other:");
+    println!("    - window(every)");
     println!("    - group_by(columns)");
     println!("    - limit(n)");
     println!("    - build_flux(bucket)");

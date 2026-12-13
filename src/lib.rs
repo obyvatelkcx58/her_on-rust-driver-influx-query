@@ -27,7 +27,7 @@
 //! ### InfluxDB v2 (Flux)
 //!
 //! ```no_run
-//! use influxdb_querying::*;
+//! use heron_rust_driver_influx_query::*;
 //!
 //! # async fn example() -> Result<()> {
 //! let config = ClientConfig::new("http://localhost:8086")
@@ -52,7 +52,7 @@
 //! ### InfluxDB v3 (SQL)
 //!
 //! ```no_run
-//! use influxdb_querying::*;
+//! use heron_rust_driver_influx_query::*;
 //!
 //! # async fn example() -> Result<()> {
 //! let config = ClientConfig::new("http://localhost:8181").with_token("my-token");
@@ -76,13 +76,12 @@
 //!
 //! Enable the `macros` feature for type-safe query builders:
 //!
-//! ```toml
-//! [dependencies]
-//! rust-influx-driver = { git = "https://github.com/obyvatelkcx58/her_on-rust-driver-influx-query", features = ["macros"] }
+//! ```sh
+//! cargo add heron-rust-driver-influx-query --features macros
 //! ```
 //!
 //! ```ignore
-//! use influxdb_querying::*;
+//! use heron_rust_driver_influx_query::*;
 //!
 //! #[derive(InfluxMeasurement)]
 //! #[influx(measurement = "cpu")]
@@ -105,7 +104,7 @@
 //! ```
 
 #[cfg(not(any(feature = "v2", feature = "v3")))]
-compile_error!("rust-influx-driver needs the feature v2 (Flux), v3 (SQL) or both");
+compile_error!("heron-rust-driver-influx-query needs the feature v2 (Flux), v3 (SQL) or both");
 
 pub mod builder;
 pub mod client;
@@ -137,7 +136,7 @@ pub use export::write_csv;
 #[cfg(feature = "v2")]
 pub use flux::FluxQueryBuilder;
 #[cfg(feature = "macros")]
-pub use influx_macros::InfluxMeasurement;
+pub use heron_rust_driver_influx_query_macros::InfluxMeasurement;
 #[cfg(feature = "v3")]
 pub use sql::SqlQueryBuilder;
 pub use strategy::QueryStrategy;

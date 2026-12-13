@@ -1,10 +1,18 @@
 use proc_macro::TokenStream;
+use proc_macro2::TokenStream as TokenStream2;
 use quote::quote;
-use syn::{parse_macro_input, Data, DeriveInput, Fields, Meta};
+use syn::{
+    ext::IdentExt, parse_macro_input, Attribute, Data, DeriveInput, Fields, Ident, LitStr, Meta,
+    Type,
+};
 
 /// Derive macro for InfluxDB measurements
 ///
 /// Generates type-safe query builders with auto-complete for tags and fields.
+///
+/// The column of a tag or a field is the name of its struct field unless `#[influx(name = "...")]`,
+/// `#[serde(rename = "...")]` or `#[serde(rename_all = "...")]` of the struct names it otherwise: the struct
+/// deserializes from the columns its queries read.
 ///
 /// # Example
 ///
@@ -18,6 +26,9 @@ use syn::{parse_macro_input, Data, DeriveInput, Fields, Meta};
 ///     #[influx(field)]
 ///     usage: f64,
 ///
+///     #[influx(field, name = "usage-system")]
+///     system: f64,
+///
 ///     #[influx(timestamp)]
 ///     time: DateTime<Utc>,
 /// }
@@ -25,52 +36,82 @@ use syn::{parse_macro_input, Data, DeriveInput, Fields, Meta};
 #[proc_macro_derive(InfluxMeasurement, attributes(influx))]
 pub fn derive_influx_measurement(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
+    expand(&input)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
 
+/// What `#[influx(...)]` makes of a field of the struct
+#[derive(Clone, Copy)]
+enum Kind {
+    Tag,
+    Field,
+    Timestamp,
+}
+
+/// A tag or a field: its methods are named after `ident`, its column is `name`.
+struct Column {
+    ident: Ident,
+    name: String,
+    ty: Type,
+}
+
+fn expand(input: &DeriveInput) -> syn::Result<TokenStream2> {
     let struct_name = &input.ident;
-    let builder_name = syn::Ident::new(&format!("{}QueryBuilder", struct_name), struct_name.span());
+    let builder_name = Ident::new(&format!("{}QueryBuilder", struct_name), struct_name.span());
 
-    // Extract measurement name from attributes
-    let measurement_name = extract_measurement_name(&input.attrs)
-        .unwrap_or_else(|| struct_name.to_string().to_lowercase());
+    let measurement_name =
+        measurement_name(&input.attrs)?.unwrap_or_else(|| struct_name.to_string().to_lowercase());
+    let rename_all = serde_name(&input.attrs, "rename_all");
 
-    // Parse fields
     let fields = match &input.data {
         Data::Struct(data) => match &data.fields {
             Fields::Named(fields) => &fields.named,
-            _ => panic!("InfluxMeasurement only supports structs with named fields"),
+            _ => {
+                return Err(syn::Error::new_spanned(
+                    struct_name,
+                    "InfluxMeasurement only supports structs with named fields",
+                ))
+            }
         },
-        _ => panic!("InfluxMeasurement can only be derived for structs"),
+        _ => {
+            return Err(syn::Error::new_spanned(
+                struct_name,
+                "InfluxMeasurement can only be derived for structs",
+            ))
+        }
     };
 
-    let mut tag_fields = Vec::new();
-    let mut field_fields = Vec::new();
-    #[allow(unused_variables)]
-    let mut _timestamp_field = None;
-
+    let mut tag_columns = Vec::new();
+    let mut field_columns = Vec::new();
     for field in fields {
-        let field_name = field.ident.as_ref().unwrap();
-        let field_type = &field.ty;
-
-        let field_kind = get_field_kind(&field.attrs);
-
-        match field_kind.as_deref() {
-            Some("tag") => tag_fields.push((field_name.clone(), field_type.clone())),
-            Some("field") => field_fields.push((field_name.clone(), field_type.clone())),
-            Some("timestamp") => _timestamp_field = Some((field_name.clone(), field_type.clone())),
-            _ => {}
+        let ident = field.ident.as_ref().expect("a named field").unraw();
+        let (kind, name) = influx_field(&field.attrs)?;
+        let name = name
+            .or_else(|| serde_name(&field.attrs, "rename"))
+            .unwrap_or_else(|| rename_field(&ident.to_string(), rename_all.as_deref()));
+        let column = Column {
+            ident,
+            name,
+            ty: field.ty.clone(),
+        };
+        match kind {
+            Some(Kind::Tag) => tag_columns.push(column),
+            Some(Kind::Field) => field_columns.push(column),
+            Some(Kind::Timestamp) | None => {}
         }
     }
 
     // Generate tag filter methods
-    let tag_methods: Vec<_> = tag_fields
+    let tag_methods: Vec<_> = tag_columns
         .iter()
-        .map(|(name, _)| {
-            let method_name = syn::Ident::new(&format!("where_{}", name), name.span());
-            let field_str = name.to_string();
+        .map(|column| {
+            let method_name = Ident::new(&format!("where_{}", column.ident), column.ident.span());
+            let name = &column.name;
 
             quote! {
                 pub fn #method_name(mut self, value: impl Into<String>) -> Self {
-                    self.filters.push((#field_str.to_string(), value.into()));
+                    self.filters.push((#name.to_string(), value.into()));
                     self
                 }
             }
@@ -78,32 +119,25 @@ pub fn derive_influx_measurement(input: TokenStream) -> TokenStream {
         .collect();
 
     // Generate field aggregation methods
-    let field_agg_methods: Vec<_> = field_fields
+    let field_agg_methods: Vec<_> = field_columns
         .iter()
-        .flat_map(|(name, ty)| {
-            let field_str = name.to_string();
-
-            // Check if field is numeric
-            let is_numeric = is_numeric_type(ty);
-
-            if is_numeric {
-                vec![
-                    gen_agg_method(name, &field_str, "sum"),
-                    gen_agg_method(name, &field_str, "avg"),
-                    gen_agg_method(name, &field_str, "min"),
-                    gen_agg_method(name, &field_str, "max"),
-                    gen_agg_method(name, &field_str, "count"),
-                ]
+        .flat_map(|column| {
+            let functions: &[&str] = if is_numeric_type(&column.ty) {
+                &["sum", "avg", "min", "max", "count"]
             } else {
-                vec![gen_agg_method(name, &field_str, "count")]
-            }
+                &["count"]
+            };
+            functions
+                .iter()
+                .map(|function| gen_agg_method(&column.ident, &column.name, function))
+                .collect::<Vec<_>>()
         })
         .collect();
 
-    let tag_names: Vec<String> = tag_fields.iter().map(|(n, _)| n.to_string()).collect();
-    let field_names: Vec<String> = field_fields.iter().map(|(n, _)| n.to_string()).collect();
+    let tag_names: Vec<&String> = tag_columns.iter().map(|column| &column.name).collect();
+    let field_names: Vec<&String> = field_columns.iter().map(|column| &column.name).collect();
 
-    let expanded = quote! {
+    Ok(quote! {
         impl #struct_name {
             /// Get the measurement name
             pub fn measurement() -> &'static str {
@@ -133,6 +167,7 @@ pub fn derive_influx_measurement(input: TokenStream) -> TokenStream {
             aggregations: Vec<(String, String)>, // (function, field)
             time_start: Option<String>,
             time_stop: Option<String>,
+            window: Option<String>,
             group_by: Vec<String>,
             limit: Option<usize>,
         }
@@ -145,6 +180,7 @@ pub fn derive_influx_measurement(input: TokenStream) -> TokenStream {
                     aggregations: Vec::new(),
                     time_start: None,
                     time_stop: None,
+                    window: None,
                     group_by: Vec::new(),
                     limit: None,
                 }
@@ -168,6 +204,13 @@ pub fn derive_influx_measurement(input: TokenStream) -> TokenStream {
                 self.time_start("-1d").time_stop("now()")
             }
 
+            /// Aggregates per window of time of `every`, a duration of Flux (`5m`, `1h`): `aggregateWindow` in
+            /// Flux, `DATE_BIN` in SQL as the column `time` that the rows are grouped and ordered by.
+            pub fn window(mut self, every: impl Into<String>) -> Self {
+                self.window = Some(every.into());
+                self
+            }
+
             pub fn group_by(mut self, columns: Vec<String>) -> Self {
                 self.group_by = columns;
                 self
@@ -182,16 +225,10 @@ pub fn derive_influx_measurement(input: TokenStream) -> TokenStream {
 
             #(#field_agg_methods)*
 
-            /// A time bound of Flux (`-1h`, `-1h30m`, `now()`, an RFC 3339 time) in SQL
-            fn sql_time(bound: &str) -> String {
-                let bound = bound.trim();
-                let (sign, magnitude) = match bound.strip_prefix('-') {
-                    Some(magnitude) => ("-", magnitude),
-                    None => ("+", bound.strip_prefix('+').unwrap_or(bound)),
-                };
-
+            /// `1h30m` as `1 hours 30 minutes`; `None` for what is not a duration of Flux
+            fn sql_interval(duration: &str) -> Option<String> {
                 let mut parts = Vec::new();
-                let mut rest = magnitude;
+                let mut rest = duration;
                 while !rest.is_empty() {
                     let digits = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
                     let (amount, tail) = rest.split_at(digits);
@@ -208,18 +245,27 @@ pub fn derive_influx_measurement(input: TokenStream) -> TokenStream {
                         "w" => "weeks",
                         "mo" => "months",
                         "y" => "years",
-                        _ => "",
+                        _ => return None,
                     };
-                    if amount.is_empty() || unit.is_empty() {
-                        parts.clear();
-                        break;
+                    if amount.is_empty() {
+                        return None;
                     }
                     parts.push(format!("{} {}", amount, unit));
                     rest = tail;
                 }
+                (!parts.is_empty()).then(|| parts.join(" "))
+            }
 
-                if !parts.is_empty() {
-                    format!("now() {} INTERVAL '{}'", sign, parts.join(" "))
+            /// A time bound of Flux (`-1h`, `-1h30m`, `now()`, an RFC 3339 time) in SQL
+            fn sql_time(bound: &str) -> String {
+                let bound = bound.trim();
+                let (sign, magnitude) = match bound.strip_prefix('-') {
+                    Some(magnitude) => ("-", magnitude),
+                    None => ("+", bound.strip_prefix('+').unwrap_or(bound)),
+                };
+
+                if let Some(interval) = Self::sql_interval(magnitude) {
+                    format!("now() {} INTERVAL '{}'", sign, interval)
                 } else if bound.starts_with(|c: char| c.is_ascii_digit()) && bound.contains('T') {
                     format!("'{}'", bound)
                 } else {
@@ -234,6 +280,36 @@ pub fn derive_influx_measurement(input: TokenStream) -> TokenStream {
                     .replace('"', "\\\"")
                     .replace("${", "\\${");
                 format!("\"{}\"", escaped)
+            }
+
+            /// The column `name` of the row `r` in Flux: `r.name`, or `r["name"]` when `name` is not an
+            /// identifier of Flux
+            fn flux_column(name: &str) -> String {
+                const KEYWORDS: [&str; 12] = [
+                    "and", "builtin", "else", "exists", "if", "import", "not", "option", "or", "package",
+                    "return", "then",
+                ];
+                let mut chars = name.chars();
+                let identifier = chars.next().is_some_and(|c| c == '_' || c.is_ascii_alphabetic())
+                    && chars.all(|c| c == '_' || c.is_ascii_alphanumeric())
+                    && !KEYWORDS.contains(&name);
+                if identifier {
+                    format!("r.{}", name)
+                } else {
+                    format!("r[{}]", Self::flux_string(name))
+                }
+            }
+
+            /// The column `name` in SQL: as it is in lowercase, quoted otherwise
+            fn sql_column(name: &str) -> String {
+                let mut chars = name.chars();
+                let plain = chars.next().is_some_and(|c| c == '_' || c.is_ascii_lowercase())
+                    && chars.all(|c| c == '_' || c.is_ascii_lowercase() || c.is_ascii_digit());
+                if plain {
+                    name.to_string()
+                } else {
+                    format!("\"{}\"", name.replace('"', "\"\""))
+                }
             }
 
             /// Build a Flux query (for InfluxDB v2)
@@ -254,8 +330,8 @@ pub fn derive_influx_measurement(input: TokenStream) -> TokenStream {
                 // Tag filters
                 for (tag, value) in &self.filters {
                     query.push_str(&format!(
-                        "\n  |> filter(fn: (r) => r.{} == {})",
-                        tag,
+                        "\n  |> filter(fn: (r) => {} == {})",
+                        Self::flux_column(tag),
                         Self::flux_string(value)
                     ));
                 }
@@ -275,9 +351,16 @@ pub fn derive_influx_measurement(input: TokenStream) -> TokenStream {
                     .iter()
                     .map(|(func, field)| {
                         let func = if func == "avg" { "mean" } else { func.as_str() };
+                        let aggregate = match &self.window {
+                            Some(every) => format!("aggregateWindow(every: {}, fn: {})", every, func),
+                            None => format!("{}()", func),
+                        };
                         format!(
-                            "{}\n  |> filter(fn: (r) => r._field == \"{}\")\n  |> {}(){}",
-                            query, field, func, limit
+                            "{}\n  |> filter(fn: (r) => r._field == {})\n  |> {}{}",
+                            query,
+                            Self::flux_string(field),
+                            aggregate,
+                            limit
                         )
                     })
                     .collect();
@@ -293,14 +376,29 @@ pub fn derive_influx_measurement(input: TokenStream) -> TokenStream {
             pub fn build_sql(self) -> String {
                 let mut query = String::from("SELECT ");
 
-                // Select clause
+                // The window of each row, the first column: the rows are grouped and ordered by it.
+                let window = self
+                    .window
+                    .as_deref()
+                    .filter(|_| !self.aggregations.is_empty())
+                    .map(|every| {
+                        let interval = Self::sql_interval(every).unwrap_or_else(|| every.to_string());
+                        format!("DATE_BIN(INTERVAL '{}', time)", interval)
+                    });
+
+                // Select clause: the window, the columns of the groups and the aggregations
                 if self.aggregations.is_empty() {
                     query.push('*');
                 } else {
-                    let agg_parts: Vec<String> = self.aggregations.iter()
-                        .map(|(func, field)| format!("{}({})", func.to_uppercase(), field))
+                    let mut parts: Vec<String> = window
+                        .iter()
+                        .map(|window| format!("{} AS time", window))
                         .collect();
-                    query.push_str(&agg_parts.join(", "));
+                    parts.extend(self.group_by.iter().cloned());
+                    parts.extend(self.aggregations.iter().map(|(func, field)| {
+                        format!("{}({})", func.to_uppercase(), Self::sql_column(field))
+                    }));
+                    query.push_str(&parts.join(", "));
                 }
 
                 // From clause
@@ -319,16 +417,28 @@ pub fn derive_influx_measurement(input: TokenStream) -> TokenStream {
 
                 // Tag filters
                 for (tag, value) in &self.filters {
-                    where_parts.push(format!("{} = '{}'", tag, value.replace('\'', "''")));
+                    where_parts.push(format!(
+                        "{} = '{}'",
+                        Self::sql_column(tag),
+                        value.replace('\'', "''")
+                    ));
                 }
 
                 if !where_parts.is_empty() {
                     query.push_str(&format!(" WHERE {}", where_parts.join(" AND ")));
                 }
 
-                // Group by
-                if !self.group_by.is_empty() {
-                    query.push_str(&format!(" GROUP BY {}", self.group_by.join(", ")));
+                // Group by, the window first
+                let mut group_by: Vec<String> = Vec::new();
+                if window.is_some() {
+                    group_by.push("1".to_string());
+                }
+                group_by.extend(self.group_by.iter().cloned());
+                if !group_by.is_empty() {
+                    query.push_str(&format!(" GROUP BY {}", group_by.join(", ")));
+                }
+                if window.is_some() {
+                    query.push_str(&format!(" ORDER BY {}", group_by.join(", ")));
                 }
 
                 // Limit
@@ -345,56 +455,129 @@ pub fn derive_influx_measurement(input: TokenStream) -> TokenStream {
                 Self::new()
             }
         }
+    })
+}
+
+/// `#[influx(measurement = "...")]` of the struct
+fn measurement_name(attrs: &[Attribute]) -> syn::Result<Option<String>> {
+    let mut measurement = None;
+    for attr in attrs.iter().filter(|attr| attr.path().is_ident("influx")) {
+        if matches!(attr.meta, Meta::Path(_)) {
+            continue;
+        }
+        attr.parse_nested_meta(|meta| {
+            if meta.path.is_ident("measurement") {
+                measurement = Some(meta.value()?.parse::<LitStr>()?.value());
+                Ok(())
+            } else {
+                Err(meta.error("expected `measurement = \"...\"`"))
+            }
+        })?;
+    }
+    Ok(measurement)
+}
+
+/// The kind and the column of a field: `#[influx(tag)]`, `#[influx(field)]`, `#[influx(timestamp)]`, with
+/// `name = "..."` for a tag or a field whose column is named otherwise
+fn influx_field(attrs: &[Attribute]) -> syn::Result<(Option<Kind>, Option<String>)> {
+    let (mut kind, mut name) = (None, None);
+    for attr in attrs.iter().filter(|attr| attr.path().is_ident("influx")) {
+        if matches!(attr.meta, Meta::Path(_)) {
+            continue;
+        }
+        attr.parse_nested_meta(|meta| {
+            if meta.path.is_ident("tag") {
+                kind = Some(Kind::Tag);
+            } else if meta.path.is_ident("field") {
+                kind = Some(Kind::Field);
+            } else if meta.path.is_ident("timestamp") {
+                kind = Some(Kind::Timestamp);
+            } else if meta.path.is_ident("name") {
+                name = Some(meta.value()?.parse::<LitStr>()?.value());
+            } else {
+                return Err(meta.error("expected `tag`, `field`, `timestamp` or `name = \"...\"`"));
+            }
+            Ok(())
+        })?;
+        if name.is_some() && !matches!(kind, Some(Kind::Tag | Kind::Field)) {
+            return Err(syn::Error::new_spanned(
+                attr,
+                "`name` is the column of a `tag` or a `field`",
+            ));
+        }
+    }
+    Ok((kind, name))
+}
+
+/// The name serde reads with `#[serde(<key> = "...")]` or `#[serde(<key>(deserialize = "..."))]`, `rename` of a
+/// field or `rename_all` of the struct. Anything else of serde is serde's to check.
+fn serde_name(attrs: &[Attribute], key: &str) -> Option<String> {
+    let mut name = None;
+    for attr in attrs.iter().filter(|attr| attr.path().is_ident("serde")) {
+        let _ = attr.parse_nested_meta(|meta| {
+            if !meta.path.is_ident(key) {
+                return skip_serde_value(&meta);
+            }
+            if meta.input.peek(syn::Token![=]) {
+                name = Some(meta.value()?.parse::<LitStr>()?.value());
+                return Ok(());
+            }
+            meta.parse_nested_meta(|inner| {
+                let value = inner.value()?.parse::<LitStr>()?;
+                if inner.path.is_ident("deserialize") {
+                    name = Some(value.value());
+                }
+                Ok(())
+            })
+        });
+    }
+    name
+}
+
+/// Passes over `key`, `key = value` or `key(...)` of a serde attribute
+fn skip_serde_value(meta: &syn::meta::ParseNestedMeta) -> syn::Result<()> {
+    if meta.input.peek(syn::Token![=]) {
+        meta.value()?.parse::<syn::Expr>()?;
+    } else if meta.input.peek(syn::token::Paren) {
+        let _content;
+        syn::parenthesized!(_content in meta.input);
+    }
+    Ok(())
+}
+
+/// `field` renamed by the rule of `#[serde(rename_all = "...")]`, as serde does it
+fn rename_field(field: &str, rule: Option<&str>) -> String {
+    let pascal = || {
+        let mut pascal = String::new();
+        let mut capitalize = true;
+        for c in field.chars() {
+            if c == '_' {
+                capitalize = true;
+            } else if capitalize {
+                pascal.push(c.to_ascii_uppercase());
+                capitalize = false;
+            } else {
+                pascal.push(c);
+            }
+        }
+        pascal
     };
 
-    TokenStream::from(expanded)
-}
-
-fn extract_measurement_name(attrs: &[syn::Attribute]) -> Option<String> {
-    for attr in attrs {
-        if let Meta::List(meta_list) = &attr.meta {
-            if meta_list.path.is_ident("influx") {
-                let tokens = &meta_list.tokens;
-                let token_str = tokens.to_string();
-
-                // Parse "measurement = "value""
-                if token_str.contains("measurement") {
-                    if let Some(start) = token_str.find('"') {
-                        if let Some(end) = token_str[start + 1..].find('"') {
-                            return Some(token_str[start + 1..start + 1 + end].to_string());
-                        }
-                    }
-                }
-            }
+    match rule {
+        Some("UPPERCASE" | "SCREAMING_SNAKE_CASE") => field.to_ascii_uppercase(),
+        Some("PascalCase") => pascal(),
+        Some("camelCase") => {
+            let pascal = pascal();
+            let mut chars = pascal.chars();
+            chars
+                .next()
+                .map(|first| first.to_ascii_lowercase().to_string() + chars.as_str())
+                .unwrap_or_default()
         }
+        Some("kebab-case") => field.replace('_', "-"),
+        Some("SCREAMING-KEBAB-CASE") => field.to_ascii_uppercase().replace('_', "-"),
+        _ => field.to_string(),
     }
-    None
-}
-
-fn get_field_kind(attrs: &[syn::Attribute]) -> Option<String> {
-    for attr in attrs {
-        if let Meta::Path(path) = &attr.meta {
-            if path.is_ident("influx") {
-                // This is just #[influx] without arguments
-                continue;
-            }
-        }
-
-        if let Meta::List(meta_list) = &attr.meta {
-            if meta_list.path.is_ident("influx") {
-                let tokens = meta_list.tokens.to_string();
-
-                if tokens.contains("tag") {
-                    return Some("tag".to_string());
-                } else if tokens.contains("field") {
-                    return Some("field".to_string());
-                } else if tokens.contains("timestamp") {
-                    return Some("timestamp".to_string());
-                }
-            }
-        }
-    }
-    None
 }
 
 fn is_numeric_type(ty: &syn::Type) -> bool {
@@ -425,16 +608,12 @@ fn is_numeric_type(ty: &syn::Type) -> bool {
     }
 }
 
-fn gen_agg_method(
-    field_name: &syn::Ident,
-    field_str: &str,
-    agg_func: &str,
-) -> proc_macro2::TokenStream {
+fn gen_agg_method(field_name: &syn::Ident, column: &str, agg_func: &str) -> TokenStream2 {
     let method_name = syn::Ident::new(&format!("{}_{}", agg_func, field_name), field_name.span());
 
     quote! {
         pub fn #method_name(mut self) -> Self {
-            self.aggregations.push((#agg_func.to_string(), #field_str.to_string()));
+            self.aggregations.push((#agg_func.to_string(), #column.to_string()));
             self
         }
     }

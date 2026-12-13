@@ -409,6 +409,35 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
 
 [[package]]
+name = "heron-rust-driver-influx-query"
+version = "0.2.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "csv",
+ "csv-core",
+ "futures",
+ "heron-rust-driver-influx-query-macros",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tokio-stream",
+ "tokio-test",
+ "url",
+]
+
+[[package]]
+name = "heron-rust-driver-influx-query-macros"
+version = "0.2.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "http"
 version = "1.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -646,15 +675,6 @@ checksum = "79f7d9f3c5adb32b20c91a75e49ba642d67cf8a0c3df7432e685f2bfefa14b78"
 dependencies = [
  "equivalent",
  "hashbrown",
-]
-
-[[package]]
-name = "influx-macros"
-version = "0.1.0"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
 ]
 
 [[package]]
@@ -1043,26 +1063,6 @@ dependencies = [
  "libc",
  "untrusted",
  "windows-sys 0.52.0",
-]
-
-[[package]]
-name = "rust-influx-driver"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "chrono",
- "csv",
- "csv-core",
- "futures",
- "influx-macros",
- "reqwest",
- "serde",
- "serde_json",
- "thiserror",
- "tokio",
- "tokio-stream",
- "tokio-test",
- "url",
 ]
 
 [[package]]

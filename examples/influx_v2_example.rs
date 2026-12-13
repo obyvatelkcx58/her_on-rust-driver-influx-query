@@ -1,4 +1,4 @@
-use influxdb_querying::*;
+use heron_rust_driver_influx_query::*;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Serialize, Deserialize)]

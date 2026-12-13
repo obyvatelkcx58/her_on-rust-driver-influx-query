@@ -3,10 +3,10 @@ members = ["influx-macros"]
 resolver = "3"
 
 [package]
-name = "rust-influx-driver"
-version = "0.1.0"
+name = "heron-rust-driver-influx-query"
+version = "0.2.0"
 edition = "2024"
-authors = ["Klaudiusz Czapla <klaudiusz.czapla.88@gmail.com>"]
+authors = ["Klaudiusz Czapla"]
 license = "Apache-2.0"
 description = "Type-safe InfluxDB client library for Rust with support for v2 (Flux) and v3 (SQL)"
 repository = "https://github.com/obyvatelkcx58/her_on-rust-driver-influx-query"
@@ -15,7 +15,7 @@ keywords = ["influxdb", "database", "query", "timeseries", "flux"]
 categories = ["database", "api-bindings"]
 
 [lib]
-name = "influxdb_querying"
+name = "heron_rust_driver_influx_query"
 path = "src/lib.rs"
 
 [dependencies]
@@ -31,7 +31,7 @@ url = "2.5.8"
 chrono = { version = "0.4.43", features = ["serde"] }
 csv = { version = "1.4.0", optional = true }
 csv-core = { version = "0.1.13", optional = true }
-influx-macros = { path = "./influx-macros", optional = true }
+heron-rust-driver-influx-query-macros = { version = "0.2.0", path = "./influx-macros", optional = true }
 
 [dev-dependencies]
 tokio-test = "0.4.5"
@@ -42,7 +42,7 @@ default = ["full"]
 v2 = ["dep:csv-core"]
 v3 = []
 csv-export = ["dep:csv"]
-macros = ["dep:influx-macros"]
+macros = ["dep:heron-rust-driver-influx-query-macros"]
 full = ["v2", "v3", "csv-export", "macros"]
 
 [[example]]

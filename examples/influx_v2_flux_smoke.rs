@@ -9,7 +9,7 @@
 //! For existing Cloud (TSM/v2) accounts, URL usually looks like:
 //! https://<region-cluster>.aws.cloud2.influxdata.com
 
-use influxdb_querying::*;
+use heron_rust_driver_influx_query::*;
 
 fn read_required_env(key: &str) -> Result<String> {
     std::env::var(key).map_err(|_| {

@@ -17,18 +17,22 @@ Type-safe InfluxDB Rust client library with support for both v2 (Flux) and v3 (S
 
 ## Installation
 
-The crate is not on crates.io: add it from git to your `Cargo.toml` (pin a `rev` or a `tag` for
-reproducible builds):
+```bash
+cargo add heron-rust-driver-influx-query
+
+# Only InfluxDB v3, with the type providers
+cargo add heron-rust-driver-influx-query --no-default-features --features v3,macros
+```
+
+Or from git (pin a `rev` or a `tag` for reproducible builds):
 
 ```toml
 [dependencies]
-rust-influx-driver = { git = "https://github.com/obyvatelkcx58/her_on-rust-driver-influx-query" }
-
-# Only InfluxDB v3, with the type providers
-rust-influx-driver = { git = "https://github.com/obyvatelkcx58/her_on-rust-driver-influx-query", default-features = false, features = ["v3", "macros"] }
+heron-rust-driver-influx-query = { git = "https://github.com/obyvatelkcx58/her_on-rust-driver-influx-query" }
 ```
 
-The package is `rust-influx-driver`, its library `influxdb_querying`: `use influxdb_querying::*;`.
+The package is `heron-rust-driver-influx-query`, its library `heron_rust_driver_influx_query`:
+`use heron_rust_driver_influx_query::*;`.
 
 By default both engine types are supported: v2 and v3. Nevertheless a developer can opt for a
 specific engine through the features `v2` and `v3` (at least one of them).
@@ -38,7 +42,7 @@ specific engine through the features `v2` and `v3` (at least one of them).
 ### InfluxDB v2 (Flux)
 
 ```rust
-use influxdb_querying::*;
+use heron_rust_driver_influx_query::*;
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -67,7 +71,7 @@ async fn main() -> Result<()> {
 ### InfluxDB v3 (SQL)
 
 ```rust
-use influxdb_querying::*;
+use heron_rust_driver_influx_query::*;
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -163,6 +167,26 @@ let query = client.sql_query()?
     .build();
 ```
 
+`window_aggregate` aggregates per window of time, as `aggregateWindow` does in Flux: the window is
+`DATE_BIN` as the column `time`, and the rows are grouped by it and the columns of `group_by`, and
+ordered so unless `order_by` says otherwise.
+
+```rust
+let query = client.sql_query()?
+    .measurement("cpu")
+    .time_range(TimeRange::last_hour())
+    .avg("usage_idle")
+    .group_by(vec!["host".to_string()])
+    .window_aggregate(Window::every("5m"))
+    .build();
+// SELECT DATE_BIN(INTERVAL '5 minutes', time) AS time, host, AVG(usage_idle) FROM "cpu" WHERE ...
+//   GROUP BY 1, host ORDER BY 1, host
+```
+
+`Window::with_offset` moves the windows (the origin of `DATE_BIN`); `with_period` is of Flux only.
+A query without aggregations has no windows. `aggregateWindow` makes a row of each window of the
+range, `null` of an empty one; `DATE_BIN` makes rows of the windows with points only.
+
 ## Streaming & Pagination
 
 ### Streaming Results
@@ -210,15 +234,14 @@ let results: Vec<MyData> = client.query_collect(&query).await?;
 
 Enable the `macros` feature (on by default):
 
-```toml
-[dependencies]
-rust-influx-driver = { git = "https://github.com/obyvatelkcx58/her_on-rust-driver-influx-query", features = ["macros"] }
+```bash
+cargo add heron-rust-driver-influx-query --features macros
 ```
 
 Define your data model:
 
 ```rust
-use influxdb_querying::*;
+use heron_rust_driver_influx_query::*;
 
 #[derive(InfluxMeasurement)]
 #[influx(measurement = "cpu")]
@@ -260,6 +283,43 @@ Benefits:
 - **Zero runtime overhead** - All code generated at compile time
 
 In Flux each aggregation is of its own field: several aggregations are a `union` of their streams.
+
+`window(every)` aggregates per window of time, a duration of Flux (`5m`, `1h`): `aggregateWindow`
+in Flux, `DATE_BIN` in SQL as the column `time`. With `group_by` the SQL selects the columns of
+the groups too, so a row tells its group.
+
+```rust
+let flux_query = CpuMetrics::query()
+    .last_hour()
+    .window("5m")
+    .avg_usage_idle()
+    .build_flux("my-bucket");
+```
+
+### Column Names
+
+The column of a tag or a field is the name of its struct field, unless serde reads it under
+another name: `#[serde(rename = "...")]` of the field, `#[serde(rename_all = "...")]` of the
+struct. So the struct deserializes from the columns its queries read. `#[influx(tag, name =
+"...")]` and `#[influx(field, name = "...")]` name the column before all of these; give serde the
+same name when the struct deserializes from the rows.
+
+The methods keep the names of the struct fields, and a raw identifier is a column of its name:
+`r#type` is the column `type`, of `count_type()`.
+
+```rust
+#[derive(Deserialize, InfluxMeasurement)]
+#[influx(measurement = "diskio")]
+#[serde(rename_all = "camelCase")]
+struct DiskIo {
+    #[influx(tag)]
+    device_name: String, // where_device_name("sda") filters the column deviceName
+    #[influx(field)]
+    read_bytes: u64,     // max_read_bytes() aggregates readBytes
+}
+```
+
+An `#[influx(...)]` the macro does not know is an error at compile time.
 
 ## Time Ranges
 
@@ -332,6 +392,23 @@ let points: Vec<Cpu> = cpu.execute_collect(&query).await?;
 
 ## Advanced Features
 
+### HTTP Client
+
+The client sends its requests with a `reqwest::Client` of its own, of the timeout of
+`with_timeout` (30 seconds by default). `with_http_client` gives it yours: one of a proxy, of TLS
+roots of your own, of default headers, or shared with the rest of the application. Its own
+timeout applies then.
+
+```rust
+let http = reqwest::Client::builder()
+    .proxy(reqwest::Proxy::all("http://proxy.example:3128")?)
+    .build()?;
+
+let config = ClientConfig::new("http://localhost:8181")
+    .with_token("my-token")
+    .with_http_client(http);
+```
+
 ### Health Check
 
 ```rust
@@ -377,7 +454,7 @@ already.
 | ------- | --------- | -------- |
 | Query Language | Flux | SQL |
 | Time Series | Optimized | Supported |
-| Window Aggregations | Native | Manual |
+| Window Aggregations | `aggregateWindow` | `DATE_BIN` |
 | Joins | Yes | Yes |
 | Performance | Fast | Faster |
 | Streaming | Yes | Yes |
@@ -402,7 +479,7 @@ let temp_v3 = client_v3.measurement::<Temperature>("temperature");
 ## Error Handling
 
 ```rust
-use influxdb_querying::InfluxDriverError;
+use heron_rust_driver_influx_query::InfluxDriverError;
 
 match client.query_collect::<MyData>(&query).await {
     Ok(results) => println!("Got {} results", results.len()),
@@ -462,6 +539,23 @@ make live-test   # tests/live.rs against InfluxDB 2 and InfluxDB 3 Core started 
 
 `make live-test` needs docker: it starts both servers on localhost (ports 18086 and 18181), writes
 test data and removes them afterwards.
+
+### Releases
+
+A tag `vX.Y.Z` publishes the crates of version `X.Y.Z` to crates.io: the workflow `release.yml`
+packages them, runs the checks of `ci.yml` and publishes the crates that are not on crates.io yet,
+with `scripts/release.sh`. The script checks first that both crates, the dependency on the crate
+of the macros and a section of `CHANGELOG.md` are of that version:
+
+```bash
+scripts/release.sh 0.2.0 --dry-run   # the checks and the packages, nothing published
+git tag v0.2.0 && git push origin v0.2.0
+```
+
+The workflow publishes by trusted publishing, with no token in the repository. The first release
+of a crate is by hand, with an API token of crates.io: `cargo login`, then
+`scripts/release.sh 0.2.0`. Each crate then gets its trusted publisher on crates.io, in Settings →
+Trusted Publishing: this repository, the workflow `release.yml` and the environment `release`.
 
 ## Credits
 

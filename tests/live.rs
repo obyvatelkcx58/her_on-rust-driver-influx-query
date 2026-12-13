@@ -6,7 +6,7 @@
 
 use chrono::{DateTime, Utc};
 use futures::StreamExt;
-use influxdb_querying::*;
+use heron_rust_driver_influx_query::*;
 use serde::Deserialize;
 
 const POINTS: i64 = 600;
@@ -121,6 +121,27 @@ struct Cpu {
     usage_idle: f64,
 }
 
+/// The mean of usage_idle of a host in a window of time.
+#[derive(Debug, Deserialize)]
+struct WindowMean {
+    time: DateTime<Utc>,
+    host: String,
+    usage_idle: f64,
+}
+
+/// cpu with columns of other names than its fields.
+#[cfg(feature = "macros")]
+#[derive(Deserialize, InfluxMeasurement)]
+#[influx(measurement = "cpu")]
+#[allow(dead_code)]
+struct CpuNamed {
+    #[influx(tag, name = "host")]
+    server: String,
+    #[influx(field)]
+    #[serde(rename = "usage_idle")]
+    idle: f64,
+}
+
 #[cfg(feature = "macros")]
 #[derive(InfluxMeasurement)]
 #[influx(measurement = "cpu")]
@@ -151,7 +172,10 @@ async fn live_v2() {
     )
     .await;
 
-    let config = ClientConfig::new(&url).with_org(&org).with_token(&token);
+    let config = ClientConfig::new(&url)
+        .with_org(&org)
+        .with_token(&token)
+        .with_http_client(reqwest::Client::new());
     let client = InfluxClient::v2(config, &bucket).expect("v2 client");
     client.health_check().await.expect("health check");
 
@@ -314,6 +338,19 @@ from(bucket: "{bucket}") |> range(start: -1h)
             .build_flux(&bucket);
         let rows: Vec<serde_json::Value> = client.query_collect(&query).await.expect("macros");
         assert_eq!(rows.len(), 2, "a mean and a max: {rows:?}");
+
+        let query = CpuNamed::query()
+            .last_hour()
+            .where_server("server1")
+            .avg_idle()
+            .window("5m")
+            .build_flux(&bucket);
+        let rows: Vec<serde_json::Value> = client.query_collect(&query).await.expect("windows");
+        assert!(rows.len() > 1, "a mean per window: {rows:?}");
+        assert!(
+            rows.iter()
+                .all(|row| row["host"] == "server1" && row["_field"] == "usage_idle")
+        );
     }
 }
 
@@ -331,7 +368,9 @@ async fn live_v3() {
     )
     .await;
 
-    let config = ClientConfig::new(&url).with_token(&token);
+    let config = ClientConfig::new(&url)
+        .with_token(&token)
+        .with_http_client(reqwest::Client::new());
     let client = InfluxClient::v3(config, &database).expect("v3 client");
     client.health_check().await.expect("health check");
 
@@ -394,6 +433,28 @@ async fn live_v3() {
         assert_csv_notes(&csv, 3);
     }
 
+    // Windows of 5 minutes over the 20 minutes of points: 4 or 5 per host, in time.
+    let windows = client
+        .sql_query()
+        .expect("sql builder")
+        .measurement("cpu")
+        .time_range(TimeRange::relative("-30m"))
+        .aggregate_as(AggregateFunction::Mean, "usage_idle", "usage_idle")
+        .group_by(vec!["host".into()])
+        .window_aggregate(Window::every("5m"))
+        .build();
+    let rows: Vec<WindowMean> = client.query_collect(&windows).await.expect("windows");
+    assert!((8..=10).contains(&rows.len()), "{rows:?}");
+    assert!(
+        rows.iter()
+            .all(|row| row.time.timestamp() % 300 == 0 && row.usage_idle > 50.0)
+    );
+    assert!(rows.windows(2).all(|pair| pair[0].time <= pair[1].time));
+    assert!(
+        rows.iter().any(|row| row.host == "server1")
+            && rows.iter().any(|row| row.host == "server2")
+    );
+
     let ordered = "SELECT * FROM cpu ORDER BY time, host";
     let paginated = client
         .query_paginated::<serde_json::Value>(ordered, PaginationConfig::new(50).with_max_pages(3))
@@ -416,5 +477,14 @@ async fn live_v3() {
             .build_sql();
         let rows: Vec<serde_json::Value> = client.query_collect(&query).await.expect("macros");
         assert_eq!(rows.len(), 1, "{rows:?}");
+
+        let query = CpuNamed::query()
+            .last_hour()
+            .where_server("server1")
+            .avg_idle()
+            .window("5m")
+            .build_sql();
+        let rows: Vec<serde_json::Value> = client.query_collect(&query).await.expect("windows");
+        assert!((4..=5).contains(&rows.len()), "a mean per window: {rows:?}");
     }
 }

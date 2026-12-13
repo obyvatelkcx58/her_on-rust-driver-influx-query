@@ -1,10 +1,10 @@
 [package]
-name = "influx-macros"
-version = "0.1.0"
+name = "heron-rust-driver-influx-query-macros"
+version = "0.2.0"
 edition = "2021"
-authors = ["Klaudiusz Czapla <klaudiusz.czapla.88@gmail.com>"]
+authors = ["Klaudiusz Czapla"]
 license = "Apache-2.0"
-description = "Procedural macros for rust-influx-driver - type-safe query builders"
+description = "Procedural macros for heron-rust-driver-influx-query - type-safe query builders"
 repository = "https://github.com/obyvatelkcx58/her_on-rust-driver-influx-query"
 
 [lib]

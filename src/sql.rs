@@ -12,6 +12,7 @@ pub struct SqlQueryBuilder {
     order_by: Vec<(String, SortDirection)>,
     limit: Option<usize>,
     offset: Option<usize>,
+    window: Option<Window>,
 }
 
 #[derive(Debug, Clone)]
@@ -40,6 +41,7 @@ impl SqlQueryBuilder {
             order_by: Vec::new(),
             limit: None,
             offset: None,
+            window: None,
         }
     }
 
@@ -146,6 +148,35 @@ impl SqlQueryBuilder {
         self
     }
 
+    /// Aggregates per window of time: `DATE_BIN` of `time` by `window.every`, the first column, named `time`, that
+    /// the rows are grouped and, unless `order_by` says otherwise, ordered by. `window.offset` moves the windows,
+    /// `window.period` is of Flux only. A query without aggregations has no windows.
+    pub fn window_aggregate(mut self, window: Window) -> Self {
+        self.window = Some(window);
+        self
+    }
+
+    /// The window of a row, when the query aggregates per window
+    fn window_bin(&self) -> Option<String> {
+        let window = self
+            .window
+            .as_ref()
+            .filter(|_| !self.aggregations.is_empty())?;
+        let every = sql_interval(&window.every).unwrap_or_else(|| window.every.clone());
+        let origin = match &window.offset {
+            Some(offset) => {
+                let (sign, magnitude) = split_sign(offset);
+                let interval = sql_interval(magnitude).unwrap_or_else(|| magnitude.to_string());
+                format!(
+                    ", TIMESTAMP '1970-01-01T00:00:00Z' {} INTERVAL '{}'",
+                    sign, interval
+                )
+            }
+            None => String::new(),
+        };
+        Some(format!("DATE_BIN(INTERVAL '{}', time{})", every, origin))
+    }
+
     fn build_select_clause(&self) -> String {
         if self.aggregations.is_empty() {
             if self.columns.is_empty() {
@@ -154,7 +185,11 @@ impl SqlQueryBuilder {
                 self.columns.join(", ")
             }
         } else {
-            let mut parts = Vec::new();
+            let mut parts: Vec<String> = self
+                .window_bin()
+                .iter()
+                .map(|window| format!("{} AS time", window))
+                .collect();
 
             // Add non-aggregated columns from group by
             for col in &self.group_by {
@@ -242,15 +277,19 @@ impl SqlQueryBuilder {
 ///
 /// A duration that is not of Flux is appended to `now()` as it is (`- INTERVAL '1 hour'`).
 fn relative_time(duration: &str) -> String {
-    let duration = duration.trim();
-    let (sign, magnitude) = match duration.strip_prefix('-') {
-        Some(magnitude) => ("-", magnitude),
-        None => ("+", duration.strip_prefix('+').unwrap_or(duration)),
-    };
-
+    let (sign, magnitude) = split_sign(duration);
     match sql_interval(magnitude) {
         Some(interval) => format!("now() {} INTERVAL '{}'", sign, interval),
-        None => format!("now() {}", duration),
+        None => format!("now() {}", duration.trim()),
+    }
+}
+
+/// The sign of a duration of Flux and its magnitude: `("-", "1h")` of `-1h`, `("+", "1h")` of `1h` and `+1h`.
+fn split_sign(duration: &str) -> (&'static str, &str) {
+    let duration = duration.trim();
+    match duration.strip_prefix('-') {
+        Some(magnitude) => ("-", magnitude),
+        None => ("+", duration.strip_prefix('+').unwrap_or(duration)),
     }
 }
 
@@ -330,12 +369,21 @@ impl QueryBuilder for SqlQueryBuilder {
             query.push_str(&format!(" WHERE {}", where_clause));
         }
 
-        // GROUP BY clause
-        if !self.group_by.is_empty() {
-            query.push_str(&format!(" GROUP BY {}", self.group_by.join(", ")));
+        // GROUP BY clause, the window first
+        let window = self.window_bin();
+        let mut group_by: Vec<String> = Vec::new();
+        if window.is_some() {
+            group_by.push("1".to_string());
+        }
+        group_by.extend(self.group_by.iter().cloned());
+        if !group_by.is_empty() {
+            query.push_str(&format!(" GROUP BY {}", group_by.join(", ")));
         }
 
-        // ORDER BY clause
+        // ORDER BY clause, the windows in time unless said otherwise
+        if self.order_by.is_empty() && window.is_some() {
+            query.push_str(&format!(" ORDER BY {}", group_by.join(", ")));
+        }
         if !self.order_by.is_empty() {
             let order_parts: Vec<String> = self
                 .order_by
@@ -414,6 +462,48 @@ mod tests {
 
         assert!(query.contains("time >= now() - INTERVAL '1 hours'"));
         assert!(query.contains("time <= now()"));
+    }
+
+    #[test]
+    fn window_aggregation() {
+        let query = SqlQueryBuilder::new()
+            .measurement("cpu")
+            .avg("usage_idle")
+            .group_by(vec!["host".to_string()])
+            .window_aggregate(Window::every("5m"))
+            .build();
+
+        assert!(
+            query.starts_with(
+                "SELECT DATE_BIN(INTERVAL '5 minutes', time) AS time, host, AVG(usage_idle) FROM \"cpu\""
+            ),
+            "{query}"
+        );
+        assert!(
+            query.ends_with(" GROUP BY 1, host ORDER BY 1, host"),
+            "{query}"
+        );
+
+        let query = SqlQueryBuilder::new()
+            .measurement("cpu")
+            .max("usage_idle")
+            .window_aggregate(Window::every("1h30m").with_offset("-15m"))
+            .order_by("time", SortDirection::Desc)
+            .build();
+        assert!(
+            query.contains(
+                "DATE_BIN(INTERVAL '1 hours 30 minutes', time, TIMESTAMP '1970-01-01T00:00:00Z' - INTERVAL '15 minutes') AS time"
+            ),
+            "{query}"
+        );
+        assert!(query.ends_with(" GROUP BY 1 ORDER BY time DESC"), "{query}");
+
+        let query = SqlQueryBuilder::new()
+            .measurement("cpu")
+            .select_all()
+            .window_aggregate(Window::every("5m"))
+            .build();
+        assert_eq!(query, "SELECT * FROM \"cpu\"", "no aggregation, no window");
     }
 
     #[test]

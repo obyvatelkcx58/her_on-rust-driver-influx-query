@@ -196,6 +196,15 @@ impl FluxCsvParser {
             ));
         }
 
+        // A row of other columns than its table is a broken or cut response, never a row to read.
+        if fields.len() != columns.len() {
+            return Err(InfluxDriverError::QueryExecution(format!(
+                "Flux CSV row of {} values in a table of {} columns",
+                fields.len(),
+                columns.len()
+            )));
+        }
+
         rows.push(FluxRow {
             columns: Arc::clone(columns),
             values: fields,
@@ -300,6 +309,18 @@ mod tests {
         assert_eq!(
             rows[0].clone().into_record()["_value"],
             serde_json::json!("+Inf")
+        );
+    }
+
+    #[test]
+    fn cut_row_is_an_error() {
+        let err = parse(&[
+            b"#datatype,string,long,double\n,result,table,_value\n,_result,0,1.5\n,_result,0",
+        ])
+        .expect_err("a cut row");
+        assert!(
+            matches!(err, InfluxDriverError::QueryExecution(_)),
+            "{err:?}"
         );
     }
 

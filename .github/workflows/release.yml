@@ -1,0 +1,36 @@
+name: release
+
+# A tag vX.Y.Z publishes the crates of version X.Y.Z to crates.io, after the checks of ci.yml.
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - run: scripts/release.sh "${GITHUB_REF_NAME#v}" --dry-run
+
+  ci:
+    needs: package
+    uses: ./.github/workflows/ci.yml
+
+  publish:
+    needs: ci
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: read
+      # Trusted publishing: crates.io gives the job a token of 30 minutes, no secret of the repository.
+      id-token: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: rust-lang/crates-io-auth-action@v1
+        id: auth
+      - run: scripts/release.sh "${GITHUB_REF_NAME#v}"
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
