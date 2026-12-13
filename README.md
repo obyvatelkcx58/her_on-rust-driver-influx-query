@@ -465,6 +465,11 @@ test data and removes them afterwards.
 
 ## Credits
 
+Inspired by [Apache.Druid.Querying](https://github.com/oskar11120/Apache.Druid.Querying) of
+oskar11120, an Apache Druid client for .NET in the manner of EF Core: a typed data source per
+measurement made by the client, columns mapped by attributes with one of its own for the time, a
+query built apart from its execution and results streamed into your own types.
+
 Built with:
 
 - [Tokio](https://tokio.rs/) - Async runtime
